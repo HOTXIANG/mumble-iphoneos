@@ -1459,6 +1459,7 @@ final class MacMessageImageQuickLookPresenter: NSObject,
     private var previewDirectory: URL?
     private var previewGeneration = UUID()
     private var preparationTask: Task<Void, Never>?
+    private var isPresenting = false
 
     override private init() {
         super.init()
@@ -1596,6 +1597,18 @@ final class MacMessageImageQuickLookPresenter: NSObject,
 
     private func showPreviewPanel(initialIndex: Int, resetsDisplayState: Bool) {
         guard let panel = QLPreviewPanel.shared() else { return }
+        isPresenting = true
+
+        // Resign any active NSTextView (including chat bubbles with links)
+        // before presenting Quick Look so AppKit does not hand panel control
+        // to an earlier link in the responder chain.
+        for window in [NSApp.keyWindow, NSApp.mainWindow].compactMap({ $0 }) {
+            if window.firstResponder is NSTextView {
+                window.makeFirstResponder(nil)
+            }
+        }
+
+        panel.updateController()
         panel.dataSource = self
         panel.delegate = self
         if resetsDisplayState {
@@ -1606,6 +1619,51 @@ final class MacMessageImageQuickLookPresenter: NSObject,
         panel.reloadData()
         panel.currentPreviewItemIndex = initialIndex
         panel.makeKeyAndOrderFront(nil)
+
+        if panel.dataSource !== self || panel.delegate !== self {
+            panel.dataSource = self
+            panel.delegate = self
+            panel.reloadData()
+            panel.currentPreviewItemIndex = initialIndex
+        }
+    }
+
+    func handleAcceptsPreviewPanelControl(_ panel: QLPreviewPanel?) -> Bool {
+        isPresenting && !previewItems.isEmpty
+    }
+
+    func handleBeginPreviewPanelControl(_ panel: QLPreviewPanel?) {
+        guard let panel else { return }
+        panel.dataSource = self
+        panel.delegate = self
+    }
+
+    func handleEndPreviewPanelControl(_ panel: QLPreviewPanel?) {
+        guard let panel, !isPresenting else { return }
+        if panel.dataSource === self {
+            panel.dataSource = nil
+        }
+        if panel.delegate === self {
+            panel.delegate = nil
+        }
+    }
+
+    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        MainActor.assumeIsolated {
+            handleAcceptsPreviewPanelControl(panel)
+        }
+    }
+
+    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            handleBeginPreviewPanelControl(panel)
+        }
+    }
+
+    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            handleEndPreviewPanelControl(panel)
+        }
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
@@ -1749,6 +1807,7 @@ final class MacMessageImageQuickLookPresenter: NSObject,
         guard let closingPanel = notification.object as? QLPreviewPanel,
               closingPanel === QLPreviewPanel.shared() else { return }
 
+        isPresenting = false
         preparationTask?.cancel()
         preparationTask = nil
         let closingGeneration = UUID()
@@ -2298,6 +2357,271 @@ private struct MacTrackpadGestureBridge: NSViewRepresentable {
 #endif
 
 // MARK: - 4. 消息列表 (Dynamic Content)
+#if os(macOS)
+@MainActor
+private final class MacChatInteractionTracker: ObservableObject {
+    weak var containerView: NSView?
+    weak var inputBarView: NSView?
+}
+private typealias ChatInteractionTracker = MacChatInteractionTracker
+
+private struct MacChatInputBarAnchor: NSViewRepresentable {
+    let tracker: MacChatInteractionTracker
+
+    func makeNSView(context: Context) -> PassthroughAnchorNSView {
+        let view = PassthroughAnchorNSView(frame: .zero)
+        tracker.inputBarView = view
+        return view
+    }
+
+    func updateNSView(_ nsView: PassthroughAnchorNSView, context: Context) {
+        if tracker.inputBarView !== nsView {
+            tracker.inputBarView = nsView
+        }
+    }
+
+    final class PassthroughAnchorNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+private struct MacChatBackgroundClickMonitor: NSViewRepresentable {
+    let tracker: MacChatInteractionTracker
+    let onDismissBackgroundInteraction: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(tracker: tracker, onDismissBackgroundInteraction: onDismissBackgroundInteraction)
+    }
+
+    func makeNSView(context: Context) -> PassthroughContainerNSView {
+        let view = PassthroughContainerNSView(frame: .zero)
+        tracker.containerView = view
+        context.coordinator.installMonitorIfNeeded()
+        return view
+    }
+
+    func updateNSView(_ nsView: PassthroughContainerNSView, context: Context) {
+        if tracker.containerView !== nsView {
+            tracker.containerView = nsView
+        }
+        context.coordinator.tracker = tracker
+        context.coordinator.onDismissBackgroundInteraction = onDismissBackgroundInteraction
+        context.coordinator.installMonitorIfNeeded()
+    }
+
+    static func dismantleNSView(_ nsView: PassthroughContainerNSView, coordinator: Coordinator) {
+        coordinator.removeMonitor()
+    }
+
+    final class PassthroughContainerNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var tracker: MacChatInteractionTracker
+        var onDismissBackgroundInteraction: () -> Void
+        private var mouseDownMonitor: Any?
+
+        init(tracker: MacChatInteractionTracker, onDismissBackgroundInteraction: @escaping () -> Void) {
+            self.tracker = tracker
+            self.onDismissBackgroundInteraction = onDismissBackgroundInteraction
+        }
+
+        func installMonitorIfNeeded() {
+            guard mouseDownMonitor == nil else { return }
+            mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                self?.handleLeftMouseDown(event)
+                return event
+            }
+        }
+
+        func removeMonitor() {
+            if let mouseDownMonitor {
+                NSEvent.removeMonitor(mouseDownMonitor)
+                self.mouseDownMonitor = nil
+            }
+        }
+
+        private func handleLeftMouseDown(_ event: NSEvent) {
+            guard let containerView = tracker.containerView,
+                  let window = containerView.window,
+                  event.window === window else { return }
+
+            let locationInContainer = containerView.convert(event.locationInWindow, from: nil)
+            guard containerView.bounds.contains(locationInContainer) else { return }
+
+            if let inputBarView = tracker.inputBarView,
+               inputBarView.window === window {
+                let locationInInput = inputBarView.convert(event.locationInWindow, from: nil)
+                if inputBarView.bounds.contains(locationInInput) {
+                    return
+                }
+            }
+
+            if let hitView = window.contentView?.hitTest(event.locationInWindow),
+               Self.isMessageTextOrScrollerView(hitView) {
+                return
+            }
+
+            if let activeTextView = window.firstResponder as? NSTextView {
+                activeTextView.setSelectedRange(NSRange(location: 0, length: 0))
+            }
+            if window.firstResponder !== window {
+                window.makeFirstResponder(nil)
+            }
+            onDismissBackgroundInteraction()
+        }
+
+        private static func isMessageTextOrScrollerView(_ view: NSView) -> Bool {
+            var current: NSView? = view
+            while let candidate = current {
+                if candidate is MessageNSTextView || candidate is NSScroller {
+                    return true
+                }
+                current = candidate.superview
+            }
+            return false
+        }
+    }
+}
+#else
+@MainActor
+private final class IOSChatInteractionTracker: ObservableObject {
+    weak var inputBarView: UIView?
+}
+private typealias ChatInteractionTracker = IOSChatInteractionTracker
+
+private struct IOSChatInputBarAnchor: UIViewRepresentable {
+    let tracker: IOSChatInteractionTracker
+
+    func makeUIView(context: Context) -> PassthroughAnchorUIView {
+        let view = PassthroughAnchorUIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        tracker.inputBarView = view
+        return view
+    }
+
+    func updateUIView(_ uiView: PassthroughAnchorUIView, context: Context) {
+        if tracker.inputBarView !== uiView {
+            tracker.inputBarView = uiView
+        }
+    }
+
+    final class PassthroughAnchorUIView: UIView {}
+}
+
+private struct IOSChatBackgroundTapDismissBridge: UIViewRepresentable {
+    let tracker: IOSChatInteractionTracker
+    let onDismissBackgroundInteraction: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(tracker: tracker, onDismissBackgroundInteraction: onDismissBackgroundInteraction)
+    }
+
+    func makeUIView(context: Context) -> PassthroughContainerUIView {
+        let view = PassthroughContainerUIView(frame: .zero)
+        view.isUserInteractionEnabled = false
+        context.coordinator.hostView = view
+        context.coordinator.attachIfNeeded()
+        return view
+    }
+
+    func updateUIView(_ uiView: PassthroughContainerUIView, context: Context) {
+        context.coordinator.hostView = uiView
+        context.coordinator.tracker = tracker
+        context.coordinator.onDismissBackgroundInteraction = onDismissBackgroundInteraction
+        context.coordinator.attachIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: PassthroughContainerUIView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class PassthroughContainerUIView: UIView {}
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        weak var hostView: UIView?
+        var tracker: IOSChatInteractionTracker
+        var onDismissBackgroundInteraction: () -> Void
+        private weak var attachedView: UIView?
+        private lazy var tapRecognizer: UITapGestureRecognizer = {
+            let recognizer = UITapGestureRecognizer(target: self, action: #selector(handleBackgroundTap))
+            recognizer.cancelsTouchesInView = false
+            recognizer.delegate = self
+            return recognizer
+        }()
+
+        init(tracker: IOSChatInteractionTracker, onDismissBackgroundInteraction: @escaping () -> Void) {
+            self.tracker = tracker
+            self.onDismissBackgroundInteraction = onDismissBackgroundInteraction
+        }
+
+        func attachIfNeeded() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let hostView = self.hostView, let target = hostView.superview else { return }
+                guard self.attachedView !== target else { return }
+                self.detach()
+                target.addGestureRecognizer(self.tapRecognizer)
+                self.attachedView = target
+            }
+        }
+
+        func detach() {
+            if let attachedView {
+                attachedView.removeGestureRecognizer(tapRecognizer)
+            }
+            attachedView = nil
+        }
+
+        @objc private func handleBackgroundTap() {
+            onDismissBackgroundInteraction()
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let hostView else { return false }
+            let locationInHost = touch.location(in: hostView)
+            guard hostView.bounds.contains(locationInHost) else { return false }
+
+            if let inputBarView = tracker.inputBarView,
+               inputBarView.window === hostView.window {
+                let locationInInput = touch.location(in: inputBarView)
+                if inputBarView.bounds.contains(locationInInput) {
+                    return false
+                }
+            }
+
+            if let touchedView = touch.view, Self.isInteractiveOrMessageView(touchedView) {
+                return false
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        private static func isInteractiveOrMessageView(_ view: UIView) -> Bool {
+            var current: UIView? = view
+            while let candidate = current {
+                if candidate is MessageUITextView ||
+                    candidate is UITextView ||
+                    candidate is UITextField ||
+                    candidate is UIControl {
+                    return true
+                }
+                current = candidate.superview
+            }
+            return false
+        }
+    }
+}
+#endif
+
 // 这个视图负责监听数据变化和 UI 刷新
 struct MessagesList: View {
     let serverManager: ServerModelManager
@@ -2315,6 +2639,7 @@ struct MessagesList: View {
     
     @State private var newMessage = ""
     @FocusState private var isTextFieldFocused: Bool
+    @StateObject private var interactionTracker = ChatInteractionTracker()
     @State private var isDragTargeted = false
     @State private var cachedRenderBlocks: [RenderBlock] = []
     @State private var pendingAutoScrollWorkItem: DispatchWorkItem?
@@ -2475,6 +2800,7 @@ struct MessagesList: View {
                     TextInputBar(
                         text: $newMessage,
                         isFocused: $isTextFieldFocused,
+                        interactionTracker: interactionTracker,
                         onSendText: sendTextMessage,
                         onSendImage: { image in
                             isTextFieldFocused = false
@@ -2552,7 +2878,28 @@ struct MessagesList: View {
                 #endif
             }
         }
-        #if os(iOS)
+        #if os(macOS)
+        .background(
+            MacChatBackgroundClickMonitor(tracker: interactionTracker) {
+                if isTextFieldFocused {
+                    isTextFieldFocused = false
+                }
+            }
+        )
+        #else
+        .background(
+            IOSChatBackgroundTapDismissBridge(tracker: interactionTracker) {
+                if isTextFieldFocused {
+                    isTextFieldFocused = false
+                }
+                UIApplication.shared.sendAction(
+                    #selector(UIResponder.resignFirstResponder),
+                    to: nil,
+                    from: nil,
+                    for: nil
+                )
+            }
+        )
         .background(
             GeometryReader { geo in
                 Color.clear.preference(
@@ -3032,6 +3379,74 @@ private struct MessageImageThumbnailButton: View {
     }
 }
 
+private struct MessageBubbleContentView: View {
+    let message: ChatMessage
+    let onImageTap: (MessageImageTapPayload) -> Void
+    let hiddenPreviewSourceID: String?
+    let tracksThumbnailFrames: Bool
+
+    #if os(macOS)
+    private let textOnlyInset = CGSize(width: 14, height: 10)
+    private let mixedTextInset = CGSize(width: 10, height: 6)
+    private let mixedTextTopPadding: CGFloat = 4
+    private let imagePadding: CGFloat = 10
+    #else
+    private let textOnlyInset = CGSize(width: 16, height: 12)
+    private let mixedTextInset = CGSize(width: 12, height: 6)
+    private let mixedTextTopPadding: CGFloat = 6
+    private let imagePadding: CGFloat = 12
+    #endif
+
+    var body: some View {
+        let hasText = !message.plainTextMessage.isEmpty
+        let hasImages = !message.images.isEmpty
+
+        if hasText && !hasImages {
+            MessageBodyTextView(
+                text: message.plainTextMessage,
+                isSentBySelf: message.isSentBySelf,
+                contentInset: textOnlyInset
+            )
+        } else if !hasText && hasImages {
+            imagesStack
+                .padding(.horizontal, imagePadding)
+                .padding(.vertical, imagePadding)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                if hasText {
+                    MessageBodyTextView(
+                        text: message.plainTextMessage,
+                        isSentBySelf: message.isSentBySelf,
+                        contentInset: mixedTextInset
+                    )
+                    .padding(.top, mixedTextTopPadding)
+                }
+                if hasImages {
+                    imagesStack
+                        .padding(.horizontal, imagePadding)
+                        .padding(.bottom, imagePadding)
+                }
+            }
+        }
+    }
+
+    private var imagesStack: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(0..<message.images.count, id: \.self) { index in
+                let sourceID = "\(message.id.uuidString)-\(index)"
+                let isHiddenForPreview = (hiddenPreviewSourceID == sourceID)
+                MessageImageThumbnailButton(
+                    sourceID: sourceID,
+                    image: message.images[index],
+                    isHiddenForPreview: isHiddenForPreview,
+                    tracksFrame: tracksThumbnailFrames,
+                    onTap: onImageTap
+                )
+            }
+        }
+    }
+}
+
 private struct MessageBubbleView: View, Equatable {
     let message: ChatMessage
     let onImageTap: (MessageImageTapPayload) -> Void
@@ -3058,38 +3473,19 @@ private struct MessageBubbleView: View, Equatable {
                     .foregroundColor(.secondary)
                     .padding(.leading, 4)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                if !message.plainTextMessage.isEmpty {
-                    MessageBodyTextView(
-                        text: message.plainTextMessage,
-                        isSentBySelf: message.isSentBySelf
-                    )
-                }
-                if !message.images.isEmpty {
-                    ForEach(0..<message.images.count, id: \.self) { index in
-                        let sourceID = "\(message.id.uuidString)-\(index)"
-                        let isHiddenForPreview = (hiddenPreviewSourceID == sourceID)
-                        MessageImageThumbnailButton(
-                            sourceID: sourceID,
-                            image: message.images[index],
-                            isHiddenForPreview: isHiddenForPreview,
-                            tracksFrame: tracksThumbnailFrames,
-                            onTap: onImageTap
-                        )
-                    }
-                }
-            }
+            MessageBubbleContentView(
+                message: message,
+                onImageTap: onImageTap,
+                hiddenPreviewSourceID: hiddenPreviewSourceID,
+                tracksThumbnailFrames: tracksThumbnailFrames
+            )
             #if os(macOS)
-            .padding(.horizontal, message.images.isEmpty ? 14 : 10)
-            .padding(.vertical, 10)
             .background(
                 message.isSentBySelf ? Color.accentColor : Color.systemGray3,
                 in: RoundedRectangle(cornerRadius: 20, style: .continuous)
             )
             .foregroundColor(message.isSentBySelf ? .white : .primary)
             #else
-            .padding(.horizontal, message.images.isEmpty ? 16 : 12)
-            .padding(.vertical, 12)
             .background(
                 message.isSentBySelf ? Color.accentColor : Color.systemGray3,
                 in: RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -3172,30 +3568,13 @@ private struct PrivateMessageBubbleView: View, Equatable {
             }
             
             // 消息内容
-            VStack(alignment: .leading, spacing: 6) {
-                if !message.plainTextMessage.isEmpty {
-                    MessageBodyTextView(
-                        text: message.plainTextMessage,
-                        isSentBySelf: message.isSentBySelf
-                    )
-                }
-                if !message.images.isEmpty {
-                    ForEach(0..<message.images.count, id: \.self) { index in
-                        let sourceID = "\(message.id.uuidString)-\(index)"
-                        let isHiddenForPreview = (hiddenPreviewSourceID == sourceID)
-                        MessageImageThumbnailButton(
-                            sourceID: sourceID,
-                            image: message.images[index],
-                            isHiddenForPreview: isHiddenForPreview,
-                            tracksFrame: tracksThumbnailFrames,
-                            onTap: onImageTap
-                        )
-                    }
-                }
-            }
+            MessageBubbleContentView(
+                message: message,
+                onImageTap: onImageTap,
+                hiddenPreviewSourceID: hiddenPreviewSourceID,
+                tracksThumbnailFrames: tracksThumbnailFrames
+            )
             #if os(macOS)
-            .padding(.horizontal, message.images.isEmpty ? 14 : 10)
-            .padding(.vertical, 10)
             .background(
                 message.isSentBySelf
                     ? Color.purple.opacity(0.7)
@@ -3208,8 +3587,6 @@ private struct PrivateMessageBubbleView: View, Equatable {
             )
             .foregroundColor(message.isSentBySelf ? .white : .primary)
             #else
-            .padding(.horizontal, message.images.isEmpty ? 16 : 12)
-            .padding(.vertical, 12)
             .background(
                 message.isSentBySelf
                     ? Color.purple.opacity(0.7)
@@ -3265,6 +3642,7 @@ private struct TextInputBar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Binding var text: String
     @FocusState.Binding var isFocused: Bool
+    @ObservedObject var interactionTracker: ChatInteractionTracker
     let onSendText: () -> Void
     let onSendImage: (PlatformImage) async -> Void
     @State private var selectedPhoto: PhotosPickerItem?
@@ -3310,6 +3688,15 @@ private struct TextInputBar: View {
                     .glassEffect(.regular.interactive().tint(sendButtonGlassTint), in: .circle)
                     .shadow(color: inputControlShadowColor, radius: inputControlShadowRadius, x: 0, y: inputControlShadowYOffset)
             }
+            .background(
+                Group {
+                    #if os(macOS)
+                    MacChatInputBarAnchor(tracker: interactionTracker)
+                    #else
+                    IOSChatInputBarAnchor(tracker: interactionTracker)
+                    #endif
+                }
+            )
             .padding(.horizontal, UIConstants.Spacing.paneHorizontalPadding)
             .padding(.vertical, 8)
         }
@@ -3345,6 +3732,15 @@ private struct TextInputBar: View {
                 )
                 .shadow(color: inputControlShadowColor, radius: inputControlShadowRadius, x: 0, y: inputControlShadowYOffset)
         }
+        .background(
+            Group {
+                #if os(macOS)
+                MacChatInputBarAnchor(tracker: interactionTracker)
+                #else
+                IOSChatInputBarAnchor(tracker: interactionTracker)
+                #endif
+            }
+        )
         .padding(.horizontal, UIConstants.Spacing.paneHorizontalPadding)
         .padding(.vertical, 8)
         .background(.ultraThinMaterial)

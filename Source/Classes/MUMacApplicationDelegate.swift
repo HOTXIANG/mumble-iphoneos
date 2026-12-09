@@ -7,6 +7,7 @@
 
 #if os(macOS)
 import AppKit
+import QuickLookUI
 import UserNotifications
 
 @MainActor
@@ -123,6 +124,26 @@ class MUMacApplicationDelegate: NSObject, NSApplicationDelegate {
         statusBarController.teardown()
         MUDatabase.teardown()
         NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: - Quick Look Panel Control
+
+    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        MainActor.assumeIsolated {
+            MacMessageImageQuickLookPresenter.shared.handleAcceptsPreviewPanelControl(panel)
+        }
+    }
+
+    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            MacMessageImageQuickLookPresenter.shared.handleBeginPreviewPanelControl(panel)
+        }
+    }
+
+    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            MacMessageImageQuickLookPresenter.shared.handleEndPreviewPanelControl(panel)
+        }
     }
     
     // MARK: - Handoff (接力)

@@ -54,6 +54,19 @@ struct IOSMessageTextTests {
         view.setMessage(AttributedString("\n"), isSentBySelf: false)
         let newline = view.messageSize(fitting: 250)
         precondition(newline.width > 0 && newline.height > 0)
+
+        view.setMessage(AttributedString("Hi"), isSentBySelf: false)
+        view.setContentInset(CGSize(width: 16, height: 12))
+        precondition(view.textContainerInset == UIEdgeInsets(top: 12, left: 16, bottom: 12, right: 16))
+        let insetShort = view.messageSize(fitting: 250)
+        precondition(abs(insetShort.width - (short.width + 32)) <= 0.5)
+        precondition(abs(insetShort.height - (short.height + 24)) <= 0.5)
+
+        view.setMessage(makeMessageBodyAttributedString(text: longURL), isSentBySelf: false)
+        let insetWide = view.messageSize(fitting: 250)
+        let insetNarrow = view.messageSize(fitting: 120)
+        precondition(insetWide.width <= 250 && insetNarrow.width <= 120)
+        precondition(insetNarrow.height > insetWide.height)
         print("iOS message text: Catalyst native logic checks passed (touch interactions not exercised)")
     }
 }

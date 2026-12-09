@@ -505,3 +505,10 @@
 "No Effects" = "No Effects";
 "Custom Chain" = "Custom Chain";
 "Untitled Preset" = "Untitled Preset";
+
+/* Chat message context menu */
+"Copy" = "Copy";
+"Copy Link" = "Copy Link";
+"Open Link" = "Open Link";
+"Copy Message" = "Copy Message";
+"Select All" = "Select All";

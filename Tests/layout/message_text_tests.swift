@@ -1,4 +1,5 @@
 import AppKit
+import QuickLookUI
 import SwiftUI
 
 @main
@@ -10,6 +11,10 @@ struct MessageTextTests {
         _ = NSApplication.shared
         checkLinkAttributes()
         checkNativeSelectionAndCopy()
+        checkQuickLookSuppression()
+        checkResignFirstResponderClearsSelection()
+        checkBubbleContentInsetSizingAndHitTesting()
+        checkLinkContextMenuAndCopy()
         checkMessageSizing()
         checkHostedMessageSizing()
 
@@ -59,10 +64,10 @@ struct MessageTextTests {
             return
         }
 
-        let expectedLinks: [(String, URL)] = [
-            ("https://example.com/路径", URL(string: "https://example.com/路径")!),
-            ("www.example.org", URL(string: "http://www.example.org")!),
-            ("person@example.com", URL(string: "mailto:person@example.com")!)
+        let expectedLinks: [(String, [URL])] = [
+            ("https://example.com/路径", [URL(string: "https://example.com/路径")!]),
+            ("www.example.org", [URL(string: "http://www.example.org")!, URL(string: "https://www.example.org")!]),
+            ("person@example.com", [URL(string: "mailto:person@example.com")!])
         ]
         var linkRuns: [(NSRange, URL)] = []
         storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
@@ -74,9 +79,9 @@ struct MessageTextTests {
             linkRuns.append((range, url))
         }
         check(linkRuns.count == expectedLinks.count, "All URL, www, and email links must become native links")
-        for (label, expectedURL) in expectedLinks {
+        for (label, expectedURLs) in expectedLinks {
             let expectedRange = (text as NSString).range(of: label)
-            check(linkRuns.contains { $0.0 == expectedRange && $0.1 == expectedURL },
+            check(linkRuns.contains { $0.0 == expectedRange && expectedURLs.contains($0.1) },
                   "Wrong native link range or destination for \(label)")
         }
         check(storage.attribute(.link, at: 0, effectiveRange: nil) == nil,
@@ -121,6 +126,203 @@ struct MessageTextTests {
         check(pasteboard.string(forType: .string) == "example.com/路径",
               "Native copy must copy only the selected substring, including Unicode")
         check(view.selectedRange() == selection, "Native copy must preserve the selection")
+    }
+
+    private static func checkQuickLookSuppression() {
+        let view = makeTextView("前文 https://example.com/test 后文")
+        guard let panel = QLPreviewPanel.shared() else {
+            failures.append("QLPreviewPanel.shared() must be available on macOS")
+            return
+        }
+        check(!view.acceptsPreviewPanelControl(panel),
+              "MessageNSTextView must never accept Quick Look panel control with empty selection")
+        view.setSelectedRange(NSRange(location: 3, length: 10))
+        check(!view.acceptsPreviewPanelControl(panel),
+              "MessageNSTextView must never accept Quick Look panel control even with a selected link")
+    }
+
+    private static func checkResignFirstResponderClearsSelection() {
+        let text = "点击背景应该取消选中的文本"
+        let view = makeTextView(text)
+        let size = view.messageSize(fitting: 240)
+        view.frame = NSRect(origin: .zero, size: size)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 160),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView?.addSubview(view)
+        check(window.makeFirstResponder(view), "MessageNSTextView must be able to become first responder")
+        view.setSelectedRange(NSRange(location: 2, length: 4))
+        check(view.selectedRange().length == 4, "Selection should be active before resigning")
+        check(window.makeFirstResponder(nil), "Clearing first responder should succeed")
+        check(view.selectedRange().length == 0,
+              "Resigning first responder must clear bubble text selection")
+    }
+
+    private static func checkBubbleContentInsetSizingAndHitTesting() {
+        let short = makeTextView("Hi")
+        let baseShortSize = short.messageSize(fitting: 240)
+        short.setContentInset(NSSize(width: 14, height: 10))
+        let insetShortSize = short.messageSize(fitting: 240)
+        check(abs(insetShortSize.width - (baseShortSize.width + 28)) <= 0.5,
+              "Content inset must expand measured width by 2 * horizontal inset")
+        check(abs(insetShortSize.height - (baseShortSize.height + 20)) <= 0.5,
+              "Content inset must expand measured height by 2 * vertical inset")
+
+        let text = "前缀 https://example.com/hello"
+        let view = makeTextView(text)
+        view.setContentInset(NSSize(width: 14, height: 10))
+        let size = view.messageSize(fitting: 300)
+        view.frame = NSRect(origin: .zero, size: size)
+        guard let container = view.textContainer, let manager = view.layoutManager else {
+            failures.append("Inset message layout manager is missing")
+            return
+        }
+        manager.ensureLayout(for: container)
+        let renderedRect = manager.usedRect(for: container)
+        check(renderedRect.maxY + 20 <= view.bounds.height + 0.5,
+              "Inset message frame must fit rendered glyphs plus vertical padding")
+
+        let midY = size.height * 0.5
+        check(view.linkInfo(at: NSPoint(x: 4, y: midY)) == nil,
+              "Left bubble padding must not trigger link hit-testing")
+        check(view.linkInfo(at: NSPoint(x: size.width - 4, y: midY)) == nil,
+              "Right bubble padding must not trigger link hit-testing")
+        check(view.linkInfo(at: NSPoint(x: size.width * 0.5, y: 2)) == nil,
+              "Top bubble padding must not trigger link hit-testing")
+        check(view.linkInfo(at: NSPoint(x: size.width * 0.5, y: size.height - 2)) == nil,
+              "Bottom bubble padding must not trigger link hit-testing")
+        check(view.linkInfo(at: NSPoint(x: 16, y: midY)) == nil,
+              "Non-link text must not report link hit-testing")
+
+        let linkRange = (text as NSString).range(of: "https://example.com/hello")
+        let linkGlyphRange = manager.glyphRange(forCharacterRange: linkRange, actualCharacterRange: nil)
+        let linkRect = manager.boundingRect(forGlyphRange: linkGlyphRange, in: container)
+        let linkHitPoint = NSPoint(
+            x: view.textContainerOrigin.x + linkRect.midX,
+            y: view.textContainerOrigin.y + linkRect.midY
+        )
+        let detected = view.linkInfo(at: linkHitPoint)
+        check(detected?.text == "https://example.com/hello",
+              "Hitting a link glyph inside an inset bubble must resolve the link info")
+
+        let textLength = (text as NSString).length
+        check(view.characterIndexForInsertion(at: NSPoint(x: 4, y: midY)) == 0,
+              "Clicking in left bubble padding should map to start of message for drag selection")
+        check(view.characterIndexForInsertion(at: NSPoint(x: size.width - 4, y: midY)) == textLength,
+              "Clicking in right bubble padding should map to end of message for drag selection")
+    }
+
+    private static func checkLinkContextMenuAndCopy() {
+        let text = "前缀 https://example.com/路径 后缀"
+        let view = makeTextView(text)
+        view.setContentInset(NSSize(width: 14, height: 10))
+        let size = view.messageSize(fitting: 320)
+        view.frame = NSRect(origin: .zero, size: size)
+        guard let container = view.textContainer, let manager = view.layoutManager else {
+            failures.append("Context menu test layout manager is missing")
+            return
+        }
+        manager.ensureLayout(for: container)
+
+        let linkRange = (text as NSString).range(of: "https://example.com/路径")
+        let linkGlyphRange = manager.glyphRange(forCharacterRange: linkRange, actualCharacterRange: nil)
+        let linkRect = manager.boundingRect(forGlyphRange: linkGlyphRange, in: container)
+        let linkPointInView = NSPoint(
+            x: view.textContainerOrigin.x + linkRect.midX,
+            y: view.textContainerOrigin.y + linkRect.midY
+        )
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView?.addSubview(view)
+        let pointInWindow = view.convert(linkPointInView, to: nil)
+        guard let rightClick = NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: pointInWindow,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ) else {
+            failures.append("Failed to construct right-mouse event for context menu test")
+            return
+        }
+
+        guard let menu = view.menu(for: rightClick) else {
+            failures.append("Right-clicking a link must return a context menu")
+            return
+        }
+
+        let titles = menu.items.filter { !$0.isSeparatorItem }.map(\.title)
+        check(titles.contains(NSLocalizedString("Copy Link", comment: "")),
+              "Link context menu must include Copy Link")
+        check(titles.contains(NSLocalizedString("Open Link", comment: "")),
+              "Link context menu must include Open Link")
+        check(titles.contains(NSLocalizedString("Copy Message", comment: "")),
+              "Link context menu must include Copy Message")
+        check(titles.contains(NSLocalizedString("Select All", comment: "")),
+              "Link context menu must include Select All")
+        check(!titles.contains("Quick Look Link") && !titles.contains("Cut") && !titles.contains("Paste"),
+              "Link context menu must not expose Quick Look Link or editable Cut/Paste items")
+
+        let pasteboard = NSPasteboard.general
+        let previousItems = (pasteboard.pasteboardItems ?? []).map { item in
+            item.types.compactMap { type -> (NSPasteboard.PasteboardType, Data)? in
+                guard let data = item.data(forType: type) else { return nil }
+                return (type, data)
+            }
+        }
+        defer {
+            pasteboard.clearContents()
+            let restoredItems = previousItems.map { values -> NSPasteboardItem in
+                let item = NSPasteboardItem()
+                for (type, data) in values { item.setData(data, forType: type) }
+                return item
+            }
+            if !restoredItems.isEmpty { pasteboard.writeObjects(restoredItems) }
+        }
+
+        if let copyLinkItem = menu.items.first(where: { $0.title == NSLocalizedString("Copy Link", comment: "") }),
+           let action = copyLinkItem.action {
+            NSApp.sendAction(action, to: copyLinkItem.target, from: copyLinkItem)
+            check(pasteboard.string(forType: .string) == "https://example.com/路径",
+                  "Triggering Copy Link must copy the readable link text")
+        } else {
+            failures.append("Copy Link item must have an action")
+        }
+
+        check(MessageNSTextView.copyableLinkString(
+            url: URL(string: "https://example.com/%E8%B7%AF%E5%BE%84")!,
+            text: "https://example.com/路径"
+        ) == "https://example.com/路径", "copyableLinkString must preserve UTF-8 URL text")
+        check(MessageNSTextView.copyableLinkString(
+            url: URL(string: "https://www.example.org")!,
+            text: "www.example.org"
+        ) == "https://www.example.org", "copyableLinkString must resolve bare www host to full URL")
+        check(MessageNSTextView.copyableLinkString(
+            url: URL(string: "mailto:person@example.com")!,
+            text: "person@example.com"
+        ) == "person@example.com", "copyableLinkString must copy email address without mailto prefix")
+
+        view.setSelectedRange(NSRange(location: 0, length: 2))
+        if let menuWithSelection = view.menu(for: rightClick) {
+            let selectionTitles = menuWithSelection.items.filter { !$0.isSeparatorItem }.map(\.title)
+            check(selectionTitles.contains(NSLocalizedString("Copy", comment: "")),
+                  "Context menu with active selection must include Copy")
+        } else {
+            failures.append("Context menu with selection should not be nil")
+        }
     }
 
     private static func checkMessageSizing() {

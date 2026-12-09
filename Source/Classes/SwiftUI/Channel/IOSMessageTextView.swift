@@ -6,14 +6,17 @@ import UIKit
 struct IOSMessageTextView: UIViewRepresentable {
     let attributedText: AttributedString
     let isSentBySelf: Bool
+    var contentInset: CGSize = .zero
 
     func makeUIView(context: Context) -> MessageUITextView {
         let textView = MessageUITextView()
+        textView.setContentInset(contentInset)
         textView.setMessage(attributedText, isSentBySelf: isSentBySelf)
         return textView
     }
 
     func updateUIView(_ uiView: MessageUITextView, context: Context) {
+        uiView.setContentInset(contentInset)
         uiView.setMessage(attributedText, isSentBySelf: isSentBySelf)
     }
 
@@ -51,6 +54,25 @@ final class MessageUITextView: UITextView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned && selectedRange.length > 0 {
+            selectedTextRange = nil
+        }
+        return resigned
+    }
+
+    func setContentInset(_ inset: CGSize) {
+        let edgeInsets = UIEdgeInsets(
+            top: inset.height,
+            left: inset.width,
+            bottom: inset.height,
+            right: inset.width
+        )
+        guard textContainerInset != edgeInsets else { return }
+        textContainerInset = edgeInsets
+    }
+
     func messageSize(fitting proposedWidth: CGFloat?) -> CGSize {
         // 短消息按内容收窄，长消息按聊天区域宽度换行。
         let naturalBounds = attributedText.boundingRect(
@@ -58,7 +80,7 @@ final class MessageUITextView: UITextView {
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             context: nil
         )
-        let naturalWidth = max(1, ceil(naturalBounds.width))
+        let naturalWidth = max(1, ceil(naturalBounds.width)) + textContainerInset.left + textContainerInset.right
         let constrainedWidth = proposedWidth.flatMap { $0.isFinite ? max(1, $0) : nil }
         let width = min(naturalWidth, constrainedWidth ?? naturalWidth)
         let fittedSize = sizeThatFits(
